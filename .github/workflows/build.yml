@@ -1,0 +1,446 @@
+name: build apk
+pluginManagement {
+    repositories {
+        google()
+        mavenCentral()
+        gradlePluginPortal()
+    }
+}
+dependencyResolutionManagement {
+    repositories {
+        google()
+        mavenCentral()
+    }
+}
+rootProject.name = "LensCam"
+include(":app")
+```
+
+## `build.gradle.kts`
+```
+plugins {
+    id("com.android.application") version "8.5.2" apply false
+    id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+}
+```
+
+## `gradle.properties`
+```
+org.gradle.jvmargs=-Xmx2g -Dfile.encoding=UTF-8
+android.useAndroidX=true
+kotlin.code.style=official
+```
+
+## `app/build.gradle.kts`
+```
+plugins {
+    id("com.android.application")
+    id("org.jetbrains.kotlin.android")
+}
+
+android {
+    namespace = "com.example.lenscam"
+    compileSdk = 34
+
+    defaultConfig {
+        applicationId = "com.example.lenscam"
+        minSdk = 29
+        targetSdk = 34
+        versionCode = 1
+        versionName = "1.0"
+    }
+
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+    kotlinOptions {
+        jvmTarget = "17"
+    }
+}
+
+dependencies {
+    implementation("androidx.core:core-ktx:1.13.1")
+    implementation("androidx.appcompat:appcompat:1.7.0")
+    val camerax = "1.3.4"
+    implementation("androidx.camera:camera-core:$camerax")
+    implementation("androidx.camera:camera-camera2:$camerax")
+    implementation("androidx.camera:camera-lifecycle:$camerax")
+    implementation("androidx.camera:camera-view:$camerax")
+}
+```
+
+## `app/src/main/AndroidManifest.xml`
+```
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <uses-permission android:name="android.permission.CAMERA" />
+    <uses-feature android:name="android.hardware.camera" android:required="false" />
+
+    <application
+        android:label="LensCam"
+        android:theme="@style/Theme.AppCompat.NoActionBar">
+        <activity
+            android:name=".MainActivity"
+            android:exported="true"
+            android:screenOrientation="portrait">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>
+```
+
+## `app/src/main/java/com/example/lenscam/MainActivity.kt`
+```
+package com.example.lenscam
+
+import android.Manifest
+import android.content.ContentValues
+import android.content.pm.PackageManager
+import android.graphics.Color
+import android.graphics.drawable.GradientDrawable
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraManager
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
+import android.provider.MediaStore
+import android.view.Gravity
+import android.view.View
+import android.view.ViewGroup
+import android.widget.FrameLayout
+import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.TextView
+import android.widget.Toast
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.annotation.OptIn
+import androidx.appcompat.app.AppCompatActivity
+import androidx.camera.camera2.interop.Camera2CameraInfo
+import androidx.camera.camera2.interop.ExperimentalCamera2Interop
+import androidx.camera.core.Camera
+import androidx.camera.core.CameraSelector
+import androidx.camera.core.ImageCapture
+import androidx.camera.core.ImageCaptureException
+import androidx.camera.core.Preview
+import androidx.camera.lifecycle.ProcessCameraProvider
+import androidx.camera.view.PreviewView
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.Observer
+import kotlin.math.hypot
+import kotlin.math.max
+import kotlin.math.roundToInt
+
+sealed class Opt(val label: String) {
+    class Zoom(label: String, val ratio: Float) : Opt(label)
+    class Cam(label: String, val id: String) : Opt(label)
+}
+
+@OptIn(ExperimentalCamera2Interop::class)
+class MainActivity : AppCompatActivity() {
+
+    private lateinit var previewView: PreviewView
+    private lateinit var freezeView: ImageView
+    private lateinit var lensBar: LinearLayout
+
+    private var provider: ProcessCameraProvider? = null
+    private var camera: Camera? = null
+    private val imageCapture = ImageCapture.Builder()
+        .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
+        .build()
+
+    private var currentId: String? = null // null = kamera belakang default
+    private var options: List<Opt> = emptyList()
+    private var selected: Opt? = null
+
+    private val handler = Handler(Looper.getMainLooper())
+    private var streamObserver: Observer<PreviewView.StreamState>? = null
+    private val fallbackFade = Runnable { fadeOutFreeze() }
+
+    private val permLauncher =
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) { ok ->
+            if (ok) startCamera() else {
+                Toast.makeText(this, "Izin kamera diperlukan", Toast.LENGTH_LONG).show()
+            }
+        }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        buildUi()
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA)
+            == PackageManager.PERMISSION_GRANTED
+        ) startCamera() else permLauncher.launch(Manifest.permission.CAMERA)
+    }
+
+    // ---------- UI (dibuat lewat kode, tanpa file layout) ----------
+    private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+
+    private fun buildUi() {
+        val root = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
+
+        previewView = PreviewView(this).apply {
+            // COMPATIBLE (TextureView) dibutuhkan agar previewView.bitmap bisa diambil
+            implementationMode = PreviewView.ImplementationMode.COMPATIBLE
+            scaleType = PreviewView.ScaleType.FILL_CENTER
+        }
+        root.addView(previewView, FrameLayout.LayoutParams(-1, -1))
+
+        freezeView = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            visibility = View.GONE
+        }
+        root.addView(freezeView, FrameLayout.LayoutParams(-1, -1))
+
+        val bottom = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            setPadding(0, 0, 0, dp(40))
+        }
+        lensBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+        }
+        bottom.addView(lensBar, LinearLayout.LayoutParams(-2, -2).apply { bottomMargin = dp(24) })
+
+        val shutter = View(this).apply {
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(Color.WHITE)
+                setStroke(dp(4), Color.parseColor("#88000000"))
+            }
+            setOnClickListener { takePhoto() }
+        }
+        bottom.addView(shutter, LinearLayout.LayoutParams(dp(72), dp(72)))
+
+        root.addView(
+            bottom,
+            FrameLayout.LayoutParams(-1, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM)
+        )
+        setContentView(root)
+    }
+
+    private fun renderLensButtons() {
+        lensBar.removeAllViews()
+        options.forEach { opt ->
+            val tv = TextView(this).apply {
+                text = opt.label
+                textSize = 15f
+                gravity = Gravity.CENTER
+                setTextColor(if (opt === selected) Color.parseColor("#FFD54F") else Color.WHITE)
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.OVAL
+                    setColor(Color.parseColor("#88000000"))
+                }
+                setOnClickListener { select(opt) }
+            }
+            lensBar.addView(tv, LinearLayout.LayoutParams(dp(48), dp(48)).apply {
+                marginStart = dp(6); marginEnd = dp(6)
+            })
+        }
+    }
+
+    // ---------- Kamera ----------
+    private fun startCamera() {
+        val future = ProcessCameraProvider.getInstance(this)
+        future.addListener({
+            provider = future.get()
+            bind(null, freeze = false)
+            buildOptions()
+        }, ContextCompat.getMainExecutor(this))
+    }
+
+    private fun selectorFor(id: String): CameraSelector =
+        CameraSelector.Builder().addCameraFilter { infos ->
+            infos.filter { Camera2CameraInfo.from(it).cameraId == id }
+        }.build()
+
+    private fun bind(id: String?, freeze: Boolean): Boolean {
+        val p = provider ?: return false
+        if (freeze) showFreeze()
+        val selector = if (id == null) CameraSelector.DEFAULT_BACK_CAMERA else selectorFor(id)
+        val preview = Preview.Builder().build()
+            .also { it.setSurfaceProvider(previewView.surfaceProvider) }
+        return try {
+            p.unbindAll()
+            camera = p.bindToLifecycle(this, selector, preview, imageCapture)
+            currentId = id
+            if (freeze) fadeWhenStreaming()
+            true
+        } catch (e: Exception) {
+            Toast.makeText(this, "Lensa ini tidak bisa diakses", Toast.LENGTH_SHORT).show()
+            if (id != null) bind(null, freeze = false)
+            fadeOutFreeze()
+            false
+        }
+    }
+
+    // Deteksi semua kamera belakang + hitung setara focal length 35mm
+    private fun discoverBackCameras(): List<Pair<String, Float>> {
+        return try {
+            val cm = getSystemService(CAMERA_SERVICE) as CameraManager
+            cm.cameraIdList.mapNotNull { id ->
+                val c = cm.getCameraCharacteristics(id)
+                if (c.get(CameraCharacteristics.LENS_FACING) != CameraCharacteristics.LENS_FACING_BACK)
+                    return@mapNotNull null
+                val f = c.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)
+                    ?.firstOrNull() ?: return@mapNotNull null
+                val size = c.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)
+                    ?: return@mapNotNull null
+                id to (f * 43.27f / hypot(size.width, size.height))
+            }
+        } catch (e: Exception) {
+            emptyList()
+        }
+    }
+
+    private fun labelFor(ratio: Float): String {
+        val r = (ratio * 2).roundToInt() / 2f
+        return if (r % 1f == 0f) "${r.toInt()}x" else "${r}x"
+    }
+
+    private fun buildOptions() {
+        val zs = camera?.cameraInfo?.zoomState?.value
+        val minZ = zs?.minZoomRatio ?: 1f
+        val maxZ = zs?.maxZoomRatio ?: 1f
+
+        val cams = discoverBackCameras()
+        val mainEq = (cams.firstOrNull { it.first == "0" } ?: cams.firstOrNull())?.second
+        val rel = if (mainEq != null) cams.map { Triple(it.first, it.second / mainEq, it.second) }
+        else emptyList()
+
+        val list = mutableListOf<Opt>()
+
+        // Ultrawide: pakai zoom (tanpa jeda) kalau didukung, kalau tidak pindah kamera fisik
+        if (minZ <= 0.55f) {
+            list += Opt.Zoom("0.5x", 0.5f)
+        } else {
+            rel.filter { it.second < 0.75f && it.second > 0.3f }
+                .minByOrNull { it.second }
+                ?.let { list += Opt.Cam("0.5x", it.first) }
+        }
+
+        list += Opt.Zoom("1x", 1f)
+
+        // Tele: kamera fisik kalau ada, kalau tidak zoom digital 2x
+        val tele = rel.filter { it.second > 1.6f }.minByOrNull { it.second }
+        if (tele != null) list += Opt.Cam(labelFor(tele.second), tele.first)
+        else if (maxZ >= 2f) list += Opt.Zoom("2x", 2f)
+
+        options = list
+        selected = list.firstOrNull { it is Opt.Zoom && it.ratio == 1f }
+        renderLensButtons()
+    }
+
+    private fun select(opt: Opt) {
+        if (opt === selected) return
+        when (opt) {
+            is Opt.Zoom -> {
+                if (currentId != null) {
+                    // sedang di kamera fisik lain -> balik ke kamera utama (pakai freeze)
+                    bind(null, freeze = true)
+                }
+                camera?.cameraControl?.setZoomRatio(opt.ratio) // tanpa jeda
+            }
+            is Opt.Cam -> {
+                if (!bind(opt.id, freeze = true)) return
+            }
+        }
+        selected = opt
+        renderLensButtons()
+    }
+
+    // ---------- Transisi tanpa jeda (freeze frame + fade) ----------
+    private fun showFreeze() {
+        val bmp = previewView.bitmap ?: return
+        freezeView.setImageBitmap(bmp)
+        freezeView.animate().cancel()
+        freezeView.alpha = 1f
+        freezeView.visibility = View.VISIBLE
+    }
+
+    private fun fadeWhenStreaming() {
+        streamObserver?.let { previewView.previewStreamState.removeObserver(it) }
+        val t0 = SystemClock.uptimeMillis()
+        val obs = object : Observer<PreviewView.StreamState> {
+            override fun onChanged(value: PreviewView.StreamState) {
+                if (value == PreviewView.StreamState.STREAMING) {
+                    previewView.previewStreamState.removeObserver(this)
+                    val wait = max(0L, 200L - (SystemClock.uptimeMillis() - t0))
+                    handler.postDelayed({ fadeOutFreeze() }, wait)
+                }
+            }
+        }
+        streamObserver = obs
+        previewView.previewStreamState.observe(this, obs)
+        handler.removeCallbacks(fallbackFade)
+        handler.postDelayed(fallbackFade, 1500) // jaga-jaga kalau tidak pernah STREAMING
+    }
+
+    private fun fadeOutFreeze() {
+        handler.removeCallbacks(fallbackFade)
+        if (freezeView.visibility != View.VISIBLE) return
+        freezeView.animate().alpha(0f).setDuration(150)
+            .withEndAction { freezeView.visibility = View.GONE }
+            .start()
+    }
+
+    // ---------- Ambil foto ----------
+    private fun takePhoto() {
+        val values = ContentValues().apply {
+            put(MediaStore.MediaColumns.DISPLAY_NAME, "LensCam_${System.currentTimeMillis()}")
+            put(MediaStore.MediaColumns.MIME_TYPE, "image/jpeg")
+            put(MediaStore.MediaColumns.RELATIVE_PATH, "Pictures/LensCam")
+        }
+        val out = ImageCapture.OutputFileOptions.Builder(
+            contentResolver, MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values
+        ).build()
+        imageCapture.takePicture(out, ContextCompat.getMainExecutor(this),
+            object : ImageCapture.OnImageSavedCallback {
+                override fun onImageSaved(r: ImageCapture.OutputFileResults) {
+                    Toast.makeText(this@MainActivity, "Tersimpan di Pictures/LensCam", Toast.LENGTH_SHORT).show()
+                }
+                override fun onError(e: ImageCaptureException) {
+                    Toast.makeText(this@MainActivity, "Gagal: ${e.message}", Toast.LENGTH_LONG).show()
+                }
+            })
+    }
+}
+```
+
+## `.github/workflows/build.yml`
+```
+name: Build APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main, master ]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.7
+
+      - name: Build debug APK
+        run: gradle assembleDebug --no-daemon
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LensCam-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
+```
